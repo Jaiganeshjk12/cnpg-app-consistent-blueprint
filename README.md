@@ -1,7 +1,7 @@
 # cnpg-app-consistent-blueprint
 App consistent Kanister Blueprint for CNPG Operator
 
-This Kanister blueprint is designed to run against a Postgresql cluster run with CNPG operator.
+This Kanister blueprint is designed to run against a Postgresql cluster CR run with CNPG operator.
 ### Assumptions
 - The blueprint uses the superuser password secret is created by the Operator and assumes the secret name to be `<ClusterName>-superuser`
 - It uses the `rw` service to connect to the active postgres instance instead of the read replicas.
