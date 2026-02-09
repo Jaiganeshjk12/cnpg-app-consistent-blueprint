@@ -1,0 +1,110 @@
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: cnpg-postgresql-hooks
+actions:
+  backupPrehook:
+    phases:
+    - name: createBackupPod
+      func: KubeOps
+      objects:
+        pgSecret:
+          kind: Secret
+          name: '{{ .Object.metadata.name }}-superuser'
+          namespace: '{{ .Object.metadata.namespace }}'
+      args:
+        operation: create
+        namespace: '{{ .Object.metadata.namespace }}'
+        spec: |-
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: postgres-backup-session
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: container
+                image: bitnamilegacy/postgresql:16
+                command:
+                - bash
+                - -o
+                - errexit
+                - -o
+                - pipefail
+                - -c
+                - |
+                  export PGHOST='{{ .Object.metadata.name }}-rw.{{ .Object.metadata.namespace }}.svc.cluster.local'
+                  export PGUSER='postgres'
+                  export PGPASSWORD='{{ index .Phases.createBackupPod.Secrets.pgSecret.Data "password" | toString }}'
+                  ## Create file descriptor to send commands to psql
+                  mkfifo /tmp/pg_in
+                  ## Create "holder" process to keep pg_in open
+                  while sleep 1; do :; done >/tmp/pg_in &
+                  ## Save "holder" PID to a file to kill it later
+                  echo $! > /tmp/holder_pid
+                  ## Run psql session reading from pg_in and writing ot pg_out
+                  ## Using tee here to keep the pod logs (might need to replace with just `> /tmp/pg_out`)
+                  ## TODO: should we track stderr here?
+                  cat /tmp/pg_in | psql -U ${PGUSER} | tee /tmp/pg_out
+
+    - func: WaitV2
+      name: waitForPodReady
+      args:
+        timeout: 5m
+        conditions:
+          anyOf:
+          - condition: '{{ $available := false }}{{ range $condition := $.status.conditions }}{{ if and (eq .type "ContainersReady") (eq .status "True") }}{{ $available = true }}{{ end }}{{ end }}{{ $available }}'
+            objectReference:
+              apiVersion: "v1"
+              name: "{{ .Phases.createBackupPod.Output.name }}"
+              namespace: '{{ .Object.metadata.namespace }}'
+              resource: "pods"
+
+    - name: startBackup
+      func: KubeExec
+      args:
+        namespace: '{{ .Object.metadata.namespace }}'
+        pod: "{{ .Phases.createBackupPod.Output.name }}"
+        command:
+        - bash
+        - -o
+        - errexit
+        - -o
+        - pipefail
+        - -c
+        - |
+          ## Send pg_backup_start command to psql session
+          echo "SELECT pg_backup_start(label => 'kanister_backup', fast => false);" > /tmp/pg_in
+          ## Make sure operation completed
+          ## TODO: maybe there's a better way to fail/log here?
+          grep -q pg_backup_start <(tail -f /tmp/pg_out)
+
+  backupPosthook:
+    phases:
+    - name: stopBackup
+      func: KubeExec
+      args:
+        namespace: '{{ .Object.metadata.namespace }}'
+        pod: postgres-backup-session
+        command:
+        - bash
+        - -o
+        - errexit
+        - -o
+        - pipefail
+        - -c
+        - |
+          ## Send pg_backup_stop command to psql session
+          echo "SELECT * FROM pg_backup_stop(wait_for_archive => true);" > /tmp/pg_in
+          ## Make sure operation completed
+          ## TODO: maybe there's a better way to fail/log here?
+          grep -q "LABEL: kanister_backup" <(tail -f /tmp/pg_out)
+    deferPhase:
+      func: KubeOps
+      args:
+        operation: delete
+        objectReference:
+          apiVersion: v1
+          resource: "pods"
+          name: postgres-backup-session
+          namespace: '{{ .Object.metadata.namespace }}'
