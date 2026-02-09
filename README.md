@@ -47,3 +47,8 @@ spec:
 Finally, use Veeam Kasten to backup and restore the application.
 Once the CNPG clusters CR annotated or blueprintbinding resource is created, Use Kasten to create policy for the application namespace and setup location profile for Kanister action within the policy.
 
+### Limitation
+Veeam Kasten doesn't actually backup the operator itself as it could be part of a different namespace. 
+It back's up the CR and the data from the PVCs that are part of the postgres cluster. 
+During the restores to a new cluster, This blueprint assumes that the operator is already installed in the cluster and the restore would fail without the operator. 
+
