@@ -5,6 +5,17 @@ metadata:
 actions:
   backupPrehook:
     phases:
+    - name: cleanupExistingPod
+      func: KubeTask
+      args:
+        image: ghcr.io/kanisterio/kanister-kubectl-1.18:0.118.0
+        command:
+        - bash
+        - -c
+        - |
+          echo "Cleaning up any existing backup pod..."
+          kubectl delete pod {{ .Object.metadata.name }}-session -n {{ .Object.metadata.namespace }} --ignore-not-found=true --timeout=30s
+          echo "Cleanup completed"
     - name: createBackupPod
       func: KubeOps
       objects:
@@ -19,12 +30,37 @@ actions:
           apiVersion: v1
           kind: Pod
           metadata:
-            name: postgres-backup-session
+            name: {{ .Object.metadata.name }}-session
           spec:
             restartPolicy: Never
+            activeDeadlineSeconds: 1200  # Force cleanup after 20 minutes maximum
             containers:
               - name: container
                 image: bitnamilegacy/postgresql:16
+                lifecycle:
+                  preStop:
+                    exec:
+                      command:
+                      - bash
+                      - -c
+                      - |
+                        echo "Pod terminating - cleaning up backup if needed"
+                        # Kill timeout process first
+                        if [ -f /tmp/timeout_pid ]; then
+                          kill $(cat /tmp/timeout_pid) 2>/dev/null || true
+                        fi
+                        # Stop backup if running
+                        if [ -f /tmp/pg_in ]; then
+                          echo "SELECT pg_backup_stop(wait_for_archive => false);" > /tmp/pg_in 2>/dev/null || true
+                          sleep 3
+                          # Check if backup stop succeeded by looking for completion message or error
+                          timeout 5 tail -f /tmp/pg_out | grep -q -E "(backup is not in progress|pg_backup_stop)" || true
+                        fi
+                        # Kill holder process
+                        if [ -f /tmp/holder_pid ]; then
+                          kill $(cat /tmp/holder_pid) 2>/dev/null || true
+                        fi
+                        echo "Cleanup completed"
                 command:
                 - bash
                 - -o
@@ -33,19 +69,67 @@ actions:
                 - pipefail
                 - -c
                 - |
-                  export PGHOST='{{ .Object.metadata.name }}-rw.{{ .Object.metadata.namespace }}.svc.cluster.local'
+                  export PGHOST='{{ .Object.metadata.name }}{{ if and .Object.spec.instances (gt .Object.spec.instances 1) }}-ro{{ else }}-rw{{ end }}.{{ .Object.metadata.namespace }}.svc.cluster.local'
                   export PGUSER='postgres'
                   export PGPASSWORD='{{ index .Phases.createBackupPod.Secrets.pgSecret.Data "password" | toString }}'
+                  
+                  # Create timeout flag file
+                  TIMEOUT_FLAG="/tmp/timeout_reached"
+                  
+                  # Function to cleanup and exit gracefully
+                  cleanup_and_exit() {
+                    echo "Cleaning up and exiting..."
+                    if [ -f /tmp/holder_pid ]; then
+                      kill $(cat /tmp/holder_pid) 2>/dev/null || true
+                    fi
+                    if [ -f /tmp/timeout_pid ]; then
+                      kill $(cat /tmp/timeout_pid) 2>/dev/null || true
+                    fi
+                    exit 0
+                  }
+                  
+                  # Trap to handle clean shutdown
+                  trap cleanup_and_exit TERM INT
+                  
                   ## Create file descriptor to send commands to psql
                   mkfifo /tmp/pg_in
                   ## Create "holder" process to keep pg_in open
                   while sleep 1; do :; done >/tmp/pg_in &
+                  HOLDER_PID=$!
                   ## Save "holder" PID to a file to kill it later
-                  echo $! > /tmp/holder_pid
-                  ## Run psql session reading from pg_in and writing ot pg_out
-                  ## Using tee here to keep the pod logs (might need to replace with just `> /tmp/pg_out`)
-                  ## TODO: should we track stderr here?
-                  cat /tmp/pg_in | psql -U ${PGUSER} | tee /tmp/pg_out
+                  echo $HOLDER_PID > /tmp/holder_pid
+                  
+                  ## Start background safety timeout (15 minutes)
+                  (
+                    sleep 900  # 15 minutes
+                    echo "TIMEOUT: Backup timeout reached after 15 minutes"
+                    # Try to stop backup gracefully
+                    echo "SELECT pg_backup_stop(wait_for_archive => false);" > /tmp/pg_in 2>/dev/null || true
+                    sleep 3
+                    # Create timeout flag and exit gracefully
+                    touch "$TIMEOUT_FLAG"
+                    echo "TIMEOUT: Signaling main process to exit cleanly"
+                    kill -TERM $PPID 2>/dev/null || true
+                  ) &
+                  TIMEOUT_PID=$!
+                  echo $TIMEOUT_PID > /tmp/timeout_pid
+                  
+                  ## Run psql session reading from pg_in and writing to pg_out
+                  ## Check for timeout flag periodically
+                  cat /tmp/pg_in | psql -U ${PGUSER} | tee /tmp/pg_out &
+                  PSQL_PID=$!
+                  
+                  # Wait for psql to complete or timeout to be reached
+                  while kill -0 $PSQL_PID 2>/dev/null; do
+                    if [ -f "$TIMEOUT_FLAG" ]; then
+                      echo "Timeout detected, cleaning up..."
+                      cleanup_and_exit
+                    fi
+                    sleep 1
+                  done
+                  
+                  # If we reach here, psql completed normally
+                  wait $PSQL_PID
 
     - func: WaitV2
       name: waitForPodReady
@@ -56,7 +140,7 @@ actions:
           - condition: '{{ $available := false }}{{ range $condition := $.status.conditions }}{{ if and (eq .type "ContainersReady") (eq .status "True") }}{{ $available = true }}{{ end }}{{ end }}{{ $available }}'
             objectReference:
               apiVersion: "v1"
-              name: "{{ .Phases.createBackupPod.Output.name }}"
+              name: "{{ .Object.metadata.name }}-session"
               namespace: '{{ .Object.metadata.namespace }}'
               resource: "pods"
 
@@ -64,7 +148,7 @@ actions:
       func: KubeExec
       args:
         namespace: '{{ .Object.metadata.namespace }}'
-        pod: "{{ .Phases.createBackupPod.Output.name }}"
+        pod: "{{ .Object.metadata.name }}-session"
         command:
         - bash
         - -o
@@ -85,7 +169,7 @@ actions:
       func: KubeExec
       args:
         namespace: '{{ .Object.metadata.namespace }}'
-        pod: postgres-backup-session
+        pod: "{{ .Object.metadata.name }}-session"
         command:
         - bash
         - -o
@@ -106,5 +190,5 @@ actions:
         objectReference:
           apiVersion: v1
           resource: "pods"
-          name: postgres-backup-session
+          name: "{{ .Object.metadata.name }}-session"
           namespace: '{{ .Object.metadata.namespace }}'
